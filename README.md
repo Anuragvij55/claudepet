@@ -32,7 +32,7 @@ It builds `ClaudePet.app`, runs the self-check, signs it ad hoc, installs it to 
 
 Requirements: Windows 10 or 11 (64-bit). Nothing else to install.
 
-1. Download `ClaudePet.exe` from the latest run of the **Windows** workflow (the repo's Actions tab, artifact `ClaudePet-windows`).
+1. Download `ClaudePet.exe` from the repo's **Releases** page.
 2. Put it somewhere it can stay, for example `%LOCALAPPDATA%\Programs\ClaudePet\ClaudePet.exe`, and double-click it.
 
 Windows may warn that the app is from an unknown publisher, because it isn't code-signed. Choose **More info → Run anyway**.
@@ -44,6 +44,7 @@ dotnet publish windows/ClaudePet.csproj -c Release -o out
 ```
 
 - Your choices and the panel's position are kept in `%APPDATA%\ClaudePet\prefs.json`; errors, if any, in `errors.log` next to it.
+- To publish a new version, push a tag such as `v1.0.1`: the **Windows** workflow builds `ClaudePet.exe`, runs the self-check and attaches it to a new release.
 - `dotnet run --project windows/check` runs the platform-independent self-check on any OS; `ClaudePet.exe --check` runs all of it on Windows.
 
 ## Answering requests from ClaudePet
