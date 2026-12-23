@@ -1,0 +1,43 @@
+name: Windows
+
+on:
+  push:
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build ClaudePet.exe
+        run: dotnet publish windows/ClaudePet.csproj -c Release -o out
+
+      - name: Self-check (hook round trip over the pipe, settings, palette)
+        shell: pwsh
+        run: |
+          $p = Start-Process out/ClaudePet.exe -ArgumentList '--check' -Wait -PassThru -NoNewWindow -RedirectStandardOutput check.txt
+          Get-Content check.txt
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - name: Screenshots of the panel and the bubble
+        shell: pwsh
+        run: |
+          Start-Process out/ClaudePet.exe -ArgumentList '--snap', 'panel.png' -Wait -NoNewWindow
+          Start-Process out/ClaudePet.exe -ArgumentList '--snap', 'bubble.png', '--mini' -Wait -NoNewWindow
+          if (-not (Test-Path panel.png) -or -not (Test-Path bubble.png)) { exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClaudePet-windows
+          path: out/ClaudePet.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: "*.png"
