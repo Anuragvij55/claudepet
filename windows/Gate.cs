@@ -168,6 +168,7 @@ public static class Gate
             ["cwd"] = Json.Str(o["cwd"]) ?? "",
             ["tool"] = tool,
             ["detail"] = Transcript.Detail(tool, o["tool_input"] as JsonObject ?? new JsonObject(), full: true),
+            ["brief"] = Transcript.Detail(tool, o["tool_input"] as JsonObject ?? new JsonObject()),
         };
         JsonObject decision;
         switch (Ask(PipeName, request, HookWait))

@@ -223,7 +223,9 @@ sealed class Store
     readonly Engine engine = new();
     readonly Dictionary<int, NamedPipeServerStream> conns = new();
     readonly Dictionary<string, int> colorIndex = new();
-    bool polling;
+    readonly Dictionary<int, HeldWatch> watches = new();
+    readonly List<FileSystemWatcher> fileWatchers = new();
+    bool polling, again;
     int nextHeld;
 
     public List<Session> Sessions = new();
@@ -240,7 +242,8 @@ sealed class Store
     {
         Poll();
         Reload();
-        // ponytail: 1s polling of a few small files; switch to FileSystemWatcher if it ever shows up in Task Manager.
+        WatchFiles();
+        // The file watch catches every change at once; this also notices a chat whose process quit.
         Every(TimeSpan.FromSeconds(1), Poll);
         Every(TimeSpan.FromMinutes(1), Reload);
     }
@@ -258,18 +261,65 @@ sealed class Store
             if (t.IsCompletedSuccessfully) ui.InvokeAsync(() => { (Skills, Connectors) = t.Result; Fire(); });
         });
 
+    /// Re-reads the chats the moment Claude writes a session file or a transcript line.
+    void WatchFiles()
+    {
+        foreach (var (dir, deep) in new[] { (Path.Combine(Paths.ClaudeDir, "sessions"), false), (Path.Combine(Paths.ClaudeDir, "projects"), true) })
+        {
+            if (!Directory.Exists(dir)) continue;
+            try
+            {
+                var w = new FileSystemWatcher(dir)
+                {
+                    IncludeSubdirectories = deep,
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                    InternalBufferSize = 64 * 1024,
+                };
+                w.Changed += (_, _) => ui.InvokeAsync(Poll);
+                w.Created += (_, _) => ui.InvokeAsync(Poll);
+                w.Deleted += (_, _) => ui.InvokeAsync(Poll);
+                w.Renamed += (_, _) => ui.InvokeAsync(Poll);
+                w.EnableRaisingEvents = true;
+                fileWatchers.Add(w);
+            }
+            catch { }
+        }
+    }
+
     void Poll()
     {
         var now = DateTime.Now;
         foreach (var k in Auto.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToList()) Auto.Remove(k);
-        if (polling) return;
+        if (polling)
+        {
+            again = true;
+            return;
+        }
         polling = true;
         Task.Run(() => engine.Snapshot()).ContinueWith(t => ui.InvokeAsync(() =>
         {
             polling = false;
             if (t.IsCompletedSuccessfully) Sessions = t.Result;
+            Settle();
             Fire();
+            if (again) // catch up on what changed meanwhile, at most ten times a second
+            {
+                again = false;
+                Task.Delay(100).ContinueWith(_ => ui.InvokeAsync(Poll));
+            }
         }));
+    }
+
+    /// Drops held requests you already answered in the chat, so ClaudePet never shows a stale Allow / Deny.
+    void Settle()
+    {
+        var now = DateTime.Now;
+        foreach (var h in HeldList.ToList())
+        {
+            if (!watches.TryGetValue(h.Id, out var w)) watches[h.Id] = w = new HeldWatch();
+            if (Core.SettledElsewhere(h, Sessions.FirstOrDefault(s => s.Sid == h.Sid), w, now)) Answer(h, null);
+        }
+        foreach (var id in watches.Keys.Where(id => HeldList.All(h => h.Id != id)).ToList()) watches.Remove(id);
     }
 
     public List<Ask> Asks()
@@ -300,7 +350,8 @@ sealed class Store
         }
         int id = ++nextHeld;
         var name = Json.Str(o["tool"]) ?? "Tool";
-        var h = new Held(id, sid, Json.Str(o["cwd"]) ?? "", new Tool("held-" + id, Transcript.ShortName(name), Json.Str(o["detail"]) ?? ""), DateTime.Now);
+        var h = new Held(id, sid, Json.Str(o["cwd"]) ?? "", new Tool("held-" + id, Transcript.ShortName(name), Json.Str(o["detail"]) ?? ""),
+                         DateTime.Now, Json.Str(o["brief"]) ?? "");
         conns[id] = pipe;
         HeldList.Add(h);
         // The hook going away (its timeout, or the turn was stopped) closes the pipe: drop the request.
@@ -1213,9 +1264,9 @@ static class Snap
         var now = DateTime.Now;
         store.Sessions = new List<Session>
         {
-            new("1-a", "a", "Merge request review", "~/code/api", "busy", null, null, now.AddMinutes(-3), new(), new Tool("x", "Bash", "npm test -- --watch=false"), new()),
-            new("2-b", "b", "Landing page copy", "~/site", "idle", null, null, now.AddMinutes(-12), new(), null, new() { "frontend-design" }),
-            new("3-c", "c", "Stock scanner", "~/scan", "idle", null, null, now.AddMinutes(-41), new(), null, new()),
+            new("1-a", "a", "Merge request review", "~/code/api", "busy", null, null, now.AddMinutes(-3), new(), new Tool("x", "Bash", "npm test -- --watch=false"), new(), new()),
+            new("2-b", "b", "Landing page copy", "~/site", "idle", null, null, now.AddMinutes(-12), new(), null, new() { "frontend-design" }, new()),
+            new("3-c", "c", "Stock scanner", "~/scan", "idle", null, null, now.AddMinutes(-41), new(), null, new(), new()),
         };
         store.Skills = new() { new("frontend-design", "Distinctive UI"), new("pdf", "PDFs"), new("docx", ""), new("xlsx", ""), new("pptx", "") };
         store.Connectors = new() { "github", "slack" };

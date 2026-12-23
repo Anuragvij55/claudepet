@@ -31,6 +31,7 @@ struct Session: Identifiable, Equatable {
     let host: String? // desktop chat id; nil for terminal sessions
     let since: Date
     let pending: [Tool]
+    let open: [Tool] // every tool call with no result yet
     let activity: Tool?
     let skills: [String]
 }
@@ -160,6 +161,7 @@ final class Engine {
                 host: o["hostSessionId"] as? String,
                 since: Date(timeIntervalSince1970: ms / 1000),
                 pending: status == "waiting" ? (t?.open ?? []) : [],
+                open: t?.open ?? [],
                 activity: status == "busy" ? (t?.open.last ?? t?.last) : nil,
                 skills: t?.skills ?? []))
         }
@@ -260,6 +262,27 @@ struct Held: Identifiable, Equatable {
     let cwd: String
     let tool: Tool
     let since: Date
+    var brief = "" // the tool call as the transcript shows it, to find it there
+}
+
+/// What ClaudePet has seen of a held request's chat so far.
+struct HeldWatch: Equatable {
+    var sawWaiting = false
+    var toolId: String?
+}
+
+/// Claude shows its own prompt in the chat while the hook waits, and ignores the hook once you answer there.
+/// So a held request is settled elsewhere when its chat leaves the waiting state, when its tool call gets a
+/// result in the transcript, or when the chat closes.
+func settledElsewhere(_ h: Held, _ s: Session?, _ w: inout HeldWatch, now: Date = Date()) -> Bool {
+    guard let s else { return now.timeIntervalSince(h.since) > 3 } // the chat closed
+    if w.toolId == nil {
+        w.toolId = s.open.last { $0.name == h.tool.name && (h.brief.isEmpty || $0.detail == h.brief) }?.id
+    }
+    if s.status == "waiting" { w.sawWaiting = true }
+    if w.sawWaiting && s.status != "waiting" { return true }
+    if let id = w.toolId, !s.open.contains(where: { $0.id == id }) { return true }
+    return false
 }
 
 func withAddr<T>(_ path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> T) -> T {
@@ -337,6 +360,7 @@ func runHook() {
         "cwd": o["cwd"] as? String ?? "",
         "tool": tool,
         "detail": Transcript.detail(tool, o["tool_input"] as? [String: Any] ?? [:], full: true),
+        "brief": Transcript.detail(tool, o["tool_input"] as? [String: Any] ?? [:]),
     ]
     let decision: [String: Any]
     switch gateAsk(gatePath, request, wait: hookWait) {
@@ -502,6 +526,9 @@ final class Store: ObservableObject {
     private let engine = Engine()
     private let io = DispatchQueue(label: "claudepet.io")
     private var polling = false
+    private var again = false // something changed while a poll was running
+    private var watches: [Int: HeldWatch] = [:]
+    private var stream: FSEventStreamRef?
     private var heldConns: [Int: (fd: Int32, src: DispatchSourceRead)] = [:]
     private var nextHeld = 0
 
@@ -528,7 +555,8 @@ final class Store: ObservableObject {
         poll()
         reloadLists()
         startGate()
-        // ponytail: 1s polling of a few small files; switch to FSEvents if it ever shows up in Activity Monitor.
+        watchFiles()
+        // The file watch catches every change at once; this also notices a chat whose process quit.
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
@@ -537,7 +565,7 @@ final class Store: ObservableObject {
     func poll() {
         let now = Date()
         if auto.values.contains(where: { $0 <= now }) { auto = auto.filter { $0.value > now } }
-        guard !polling else { return }
+        guard !polling else { again = true; return }
         polling = true
         let engine = engine
         io.async {
@@ -545,8 +573,41 @@ final class Store: ObservableObject {
             Task { @MainActor in
                 self.polling = false
                 if snap != self.sessions { self.sessions = snap }
+                self.settleHeld()
+                if self.again { // catch up on what changed meanwhile, at most ten times a second
+                    self.again = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { MainActor.assumeIsolated { self.poll() } }
+                }
             }
         }
+    }
+
+    /// Drops held requests you already answered in the chat, so ClaudePet never shows a stale Allow / Deny.
+    private func settleHeld() {
+        for h in held {
+            var w = watches[h.id] ?? HeldWatch()
+            let gone = settledElsewhere(h, sessions.first { $0.sid == h.sid }, &w)
+            watches[h.id] = w
+            if gone { answer(h, nil) }
+        }
+        watches = watches.filter { id, _ in held.contains { $0.id == id } }
+    }
+
+    /// Re-reads the chats the moment Claude writes a session file or a transcript line.
+    private func watchFiles() {
+        let paths = [claudeDir.appendingPathComponent("sessions").path, claudeDir.appendingPathComponent("projects").path] as CFArray
+        var ctx = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
+        let callback: FSEventStreamCallback = { _, info, _, _, _, _ in
+            guard let info else { return }
+            let store = Unmanaged<Store>.fromOpaque(info).takeUnretainedValue()
+            MainActor.assumeIsolated { store.poll() }
+        }
+        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer)
+        guard let s = FSEventStreamCreate(nil, callback, &ctx, paths, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.05, flags)
+        else { return }
+        FSEventStreamSetDispatchQueue(s, .main)
+        FSEventStreamStart(s)
+        stream = s
     }
 
     func reloadLists() {
@@ -586,7 +647,7 @@ final class Store: ObservableObject {
                      tool: Tool(id: "held-\(nextHeld)",
                                 name: name.hasPrefix("mcp__") ? (name.components(separatedBy: "__").last ?? name) : name,
                                 detail: o["detail"] as? String ?? ""),
-                     since: Date())
+                     since: Date(), brief: o["brief"] as? String ?? "")
         // The hook going away (its timeout, or the turn was stopped) closes the socket: drop the request.
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
         src.setEventHandler { [weak self] in
@@ -2152,6 +2213,23 @@ func selfCheck() {
     close(server)
     unlink(sock)
     precondition(gateAsk(sock, ["tool": "Bash"], wait: 1) == nil, "no app listening falls back")
+    // a request answered in the chat itself is dropped as soon as the chat moves on
+    func chat(_ status: String, _ open: [Tool]) -> Session {
+        Session(id: "1", sid: "s", name: "c", folder: "~", status: status, waitingFor: nil, host: nil, since: Date(),
+                pending: [], open: open, activity: nil, skills: [])
+    }
+    let call = Tool(id: "t9", name: "Bash", detail: "git push"), sibling = Tool(id: "t8", name: "Bash", detail: "ls")
+    let held1 = Held(id: 1, sid: "s", cwd: "/", tool: Tool(id: "held-1", name: "Bash", detail: "git push"), since: Date(), brief: "git push")
+    var w = HeldWatch()
+    precondition(!settledElsewhere(held1, chat("busy", [sibling, call]), &w) && w.toolId == "t9", "finds its own tool call")
+    precondition(!settledElsewhere(held1, chat("waiting", [sibling, call]), &w), "still waiting")
+    precondition(settledElsewhere(held1, chat("busy", [sibling, call]), &w), "answered in the chat: the chat moved on")
+    var w2 = HeldWatch()
+    _ = settledElsewhere(held1, chat("busy", [sibling, call]), &w2)
+    precondition(!settledElsewhere(held1, chat("busy", [call]), &w2), "another call finishing doesn't settle it")
+    precondition(settledElsewhere(held1, chat("busy", []), &w2), "its own call got a result")
+    precondition(!settledElsewhere(held1, nil, &w2, now: held1.since + 1) && settledElsewhere(held1, nil, &w2, now: held1.since + 5), "chat closed")
+
     // the hook goes in once, keeps everything else, moves with the app, and comes out cleanly
     let other: [String: Any] = ["type": "command", "command": "afplay ding.aiff"]
     let before: [String: Any] = ["theme": "dark", "hooks": ["PreToolUse": [["matcher": "Bash", "hooks": [other]]],

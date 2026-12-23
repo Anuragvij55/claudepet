@@ -16,12 +16,20 @@ namespace ClaudePet;
 public sealed record Tool(string Id, string Name, string Detail);
 
 public sealed record Session(string Id, string Sid, string Name, string Folder, string Status, string? WaitingFor,
-                             string? Host, DateTime Since, List<Tool> Pending, Tool? Activity, List<string> Skills);
+                             string? Host, DateTime Since, List<Tool> Pending, Tool? Activity, List<string> Skills,
+                             List<Tool> Open); // Open: every tool call with no result yet
 
 public sealed record SkillInfo(string Name, string Summary);
 
-/// A permission request parked in ClaudePet until you answer it.
-public sealed record Held(int Id, string Sid, string Cwd, Tool Tool, DateTime Since);
+/// A permission request parked in ClaudePet until you answer it. Brief is the tool call as the transcript shows it.
+public sealed record Held(int Id, string Sid, string Cwd, Tool Tool, DateTime Since, string Brief = "");
+
+/// What ClaudePet has seen of a held request's chat so far.
+public sealed class HeldWatch
+{
+    public bool SawWaiting;
+    public string? ToolId;
+}
 
 /// Something a chat is waiting on you for: a held request (answerable here) or a prompt open in the chat.
 public sealed record Ask(string Key, string Sid, string Chat, string Tool, string Title, string Detail, Held? Held, Session? Session);
@@ -226,7 +234,8 @@ public sealed class Engine
                 Since: DateTimeOffset.FromUnixTimeMilliseconds((long)ms).LocalDateTime,
                 Pending: status == "waiting" ? new List<Tool>(t?.Open ?? new()) : new(),
                 Activity: status == "busy" ? (t?.Open.LastOrDefault() ?? t?.Last) : null,
-                Skills: new List<string>(t?.Skills ?? new())));
+                Skills: new List<string>(t?.Skills ?? new()),
+                Open: new List<Tool>(t?.Open ?? new())));
         }
         foreach (var gone in transcripts.Keys.Where(k => !live.Contains(k)).ToList()) transcripts.Remove(gone);
         return list.OrderByDescending(s => s.Since).ToList();
@@ -271,6 +280,18 @@ public static class Core
         if (s.WaitingFor == "permission prompt") return "Needs your permission";
         var w = s.WaitingFor ?? "needs input";
         return w.Length == 0 ? "Needs input" : char.ToUpper(w[0]) + w[1..];
+    }
+
+    /// Claude shows its own prompt in the chat while the hook waits, and ignores the hook once you answer there.
+    /// So a held request is settled elsewhere when its chat leaves the waiting state, when its tool call gets a
+    /// result in the transcript, or when the chat closes.
+    public static bool SettledElsewhere(Held h, Session? s, HeldWatch w, DateTime now)
+    {
+        if (s == null) return (now - h.Since).TotalSeconds > 3; // the chat closed
+        w.ToolId ??= s.Open.LastOrDefault(t => t.Name == h.Tool.Name && (h.Brief.Length == 0 || t.Detail == h.Brief))?.Id;
+        if (s.Status == "waiting") w.SawWaiting = true;
+        if (w.SawWaiting && s.Status != "waiting") return true;
+        return w.ToolId != null && !s.Open.Any(t => t.Id == w.ToolId);
     }
 
     public static string Ago(DateTime d)
@@ -764,6 +785,23 @@ public static class CoreCheck
             Check(Core.Reason(snap[0]) == "Needs your permission", "reason");
         }
         finally { Environment.SetEnvironmentVariable("CLAUDE_CONFIG_DIR", before); }
+
+        // a request answered in the chat itself is dropped as soon as the chat moves on
+        var call = new Tool("t9", "Bash", "git push");
+        var sibling = new Tool("t8", "Bash", "ls");
+        Session Chat(string status, params Tool[] open) =>
+            new("1", "s", "c", "~", status, null, null, DateTime.Now, new(), null, new(), open.ToList());
+        var held = new Held(1, "s", "/", new Tool("held-1", "Bash", "git push"), DateTime.Now, "git push");
+        var w = new HeldWatch();
+        Check(!Core.SettledElsewhere(held, Chat("busy", sibling, call), w, DateTime.Now) && w.ToolId == "t9", "finds its own tool call");
+        Check(!Core.SettledElsewhere(held, Chat("waiting", sibling, call), w, DateTime.Now), "still waiting");
+        Check(Core.SettledElsewhere(held, Chat("busy", sibling, call), w, DateTime.Now), "answered in the chat: the chat moved on");
+        var w2 = new HeldWatch();
+        Core.SettledElsewhere(held, Chat("busy", sibling, call), w2, DateTime.Now);
+        Check(!Core.SettledElsewhere(held, Chat("busy", call), w2, DateTime.Now), "another call finishing doesn't settle it");
+        Check(Core.SettledElsewhere(held, Chat("busy"), w2, DateTime.Now), "its own call got a result");
+        Check(!Core.SettledElsewhere(held, null, w2, held.Since.AddSeconds(1)) && Core.SettledElsewhere(held, null, w2, held.Since.AddSeconds(5)),
+              "chat closed");
 
         // skill frontmatter, and what an Edit approval shows
         Check(Core.Frontmatter("---\nname: x\ndescription: >\n  hello\n  world\n---\nbody") == ("x", "hello world"), "frontmatter");
