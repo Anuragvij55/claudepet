@@ -2,8 +2,9 @@ import SwiftUI
 import AppKit
 import ApplicationServices
 import Combine
+import ServiceManagement
 
-// PulseBar: Claude on the Touch Bar. Reads Claude Code's live session registry (~/.claude/sessions/<pid>.json:
+// ClaudePet: Claude on the Touch Bar. Reads Claude Code's live session registry (~/.claude/sessions/<pid>.json:
 // name, status, waitingFor), tails each transcript for pending tool calls and skills used, and answers
 // permission requests through a PermissionRequest hook.
 
@@ -243,13 +244,13 @@ func frontmatter(_ text: String) -> (String?, String?) {
 
 // MARK: - Approval gate (PermissionRequest hook <-> Touch Bar app)
 //
-// The hook (`PulseBar --hook`) hands a permission request to the running app over a
+// The hook (`ClaudePet --hook`) hands a permission request to the running app over a
 // Unix socket and blocks for the answer. Both ends check that the other side is a process running
 // this very binary, and the app only answers "allow" when you tap Allow, so a script writing to
 // the socket can't approve anything. No answer / no app running = Claude's normal prompt.
 // Auto-allow lives only in the app's memory (never on disk), so no session can switch it on for itself.
 
-let gateDir = home.appendingPathComponent(".pulsebar")
+let gateDir = home.appendingPathComponent(".claudepet")
 let gatePath = gateDir.appendingPathComponent("gate.sock").path
 let hookWait: TimeInterval = 590 // under the hook's 600s timeout, so the hook never errors out
 
@@ -499,7 +500,7 @@ final class Store: ObservableObject {
     @Published var seenAt = Date()
 
     private let engine = Engine()
-    private let io = DispatchQueue(label: "pulsebar.io")
+    private let io = DispatchQueue(label: "claudepet.io")
     private var polling = false
     private var heldConns: [Int: (fd: Int32, src: DispatchSourceRead)] = [:]
     private var nextHeld = 0
@@ -979,7 +980,7 @@ final class TouchBarUI: NSObject, NSTouchBarDelegate {
     enum Mode: Equatable { case asks, home, chat(String) }
 
     let store: Store
-    let tray = NSCustomTouchBarItem(identifier: .init("dev.pulsebar.pet"))
+    let tray = NSCustomTouchBarItem(identifier: .init("dev.claudepet.pet"))
     let petButton = NSButton(image: Pet.image(.idle, 0), target: nil, action: nil)
     let bar = NSTouchBar()
     let row = NSStackView()
@@ -1010,7 +1011,7 @@ final class TouchBarUI: NSObject, NSTouchBarDelegate {
         petButton.action = #selector(petTapped)
         tray.view = petButton
         bar.delegate = self
-        bar.defaultItemIdentifiers = [.init("dev.pulsebar.row")]
+        bar.defaultItemIdentifiers = [.init("dev.claudepet.row")]
         row.orientation = .horizontal
         row.spacing = 8
         tabs.target = self
@@ -1301,7 +1302,7 @@ final class TouchBarUI: NSObject, NSTouchBarDelegate {
                     self?.mode = .chat(s.sid)
                     self?.render()
                 }
-            } + [.init(text: "Quit PulseBar", color: Palette.raised) { NSApp.terminate(nil) }]
+            } + [.init(text: "Quit ClaudePet", color: Palette.raised) { NSApp.terminate(nil) }]
         case 1:
             let inUse = Set(store.sessions.flatMap(\.skills))
             let skills = store.skills.sorted { (inUse.contains($0.name) ? 0 : 1, $0.name) < (inUse.contains($1.name) ? 0 : 1, $1.name) }
@@ -1367,6 +1368,15 @@ final class PanelState: ObservableObject {
     @Published var mini = UserDefaults.standard.bool(forKey: "PanelMinimised") { // shrunk to the pet bubble
         didSet { UserDefaults.standard.set(mini, forKey: "PanelMinimised") }
     }
+    @Published var tab = 0 // Chats, Skills, Connectors
+    @Published var openAtLogin = UserDefaults.standard.object(forKey: "OpenAtLogin") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(openAtLogin, forKey: "OpenAtLogin"); syncLoginItem() }
+    }
+    /// Off: Claude asks in the chat as usual, and ClaudePet only shows what's waiting.
+    @Published var hookOn = UserDefaults.standard.object(forKey: "AnswerHere") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(hookOn, forKey: "AnswerHere"); problem = syncHook(on: hookOn) }
+    }
+    @Published var problem: String?
 }
 
 struct PanelActions {
@@ -1394,6 +1404,7 @@ final class PanelController {
         didSet { UserDefaults.standard.set(anchor.map(NSStringFromPoint), forKey: "PanelAnchor") }
     }
     var dragStart: (mouse: NSPoint, origin: NSPoint)?
+    var shown = false
     var sub: AnyCancellable?
 
     init(store: Store) {
@@ -1412,8 +1423,7 @@ final class PanelController {
             .environmentObject(state)
         panel.contentView = FirstClickHost(rootView: root)
         screen = claudeScreen()
-        place()
-        panel.orderFrontRegardless()
+        place() // shown once there's a chat; see changed()
         // the window sizes itself to its content; keep its top-right corner where it belongs
         NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: panel, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.place() }
@@ -1467,6 +1477,29 @@ final class PanelController {
         if !keys.subtracting(seen).isEmpty { pet.entered = Date() } // a new request: the pet walks in (minimised stays minimised)
         seen = keys
         pet.mood = !keys.isEmpty ? .alert : !store.auto.isEmpty ? .cool : !store.working.isEmpty ? .walk : .idle
+        if !store.sessions.isEmpty || !keys.isEmpty {
+            show(true)
+        } else if shown { // no chats open: fade away, unless one turns up in the next few seconds
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.store.sessions.isEmpty, self.store.asks.isEmpty else { return }
+                    self.show(false)
+                }
+            }
+        }
+    }
+
+    func show(_ on: Bool) {
+        guard on != shown else { return }
+        shown = on
+        if on {
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            place()
+        }
+        NSAnimationContext.runAnimationGroup({ $0.duration = 0.25; panel.animator().alphaValue = on ? 1 : 0 }) { [weak self] in
+            MainActor.assumeIsolated { if self?.shown == false { self?.panel.orderOut(nil) } }
+        }
     }
 }
 
@@ -1551,6 +1584,7 @@ struct SidePanelView: View {
     @ObservedObject var pet: PetModel
     let act: PanelActions
     @State private var contentHeight: CGFloat = 0
+    @Namespace private var tabPill
     static let spring = Animation.spring(response: 0.45, dampingFraction: 0.82)
 
     var body: some View {
@@ -1563,10 +1597,12 @@ struct SidePanelView: View {
     }
 
     @ViewBuilder var menu: some View {
-        Button(state.mini ? "Open PulseBar" : "Minimise") { state.mini.toggle() }
+        Button(state.mini ? "Open ClaudePet" : "Minimise") { state.mini.toggle() }
         Button("Move back to the right edge") { act.reset() }
+        Toggle("Answer requests in ClaudePet", isOn: $state.hookOn)
+        Toggle("Open at login", isOn: $state.openAtLogin)
         Divider()
-        Button("Quit PulseBar") { NSApp.terminate(nil) }
+        Button("Quit ClaudePet") { NSApp.terminate(nil) }
     }
 
     /// Minimised: just the pet, with a count when something needs you. Click to open, drag to move.
@@ -1589,7 +1625,7 @@ struct SidePanelView: View {
         .onTapGesture { state.mini = false }
         .gesture(dragToMove)
         .contextMenu { menu }
-        .help(n == 0 ? "Open PulseBar" : n == 1 ? "1 chat needs you. Click to open" : "\(n) chats need you. Click to open")
+        .help(n == 0 ? "Open ClaudePet" : n == 1 ? "1 chat needs you. Click to open" : "\(n) chats need you. Click to open")
         .fixedSize()
     }
 
@@ -1601,18 +1637,16 @@ struct SidePanelView: View {
         let maxBody = (NSScreen.screens.map(\.visibleFrame.height).min() ?? 800) - 110
         VStack(spacing: 0) {
             header(asks: asks.count, working: working.count)
+            if let problem = state.problem {
+                Text(problem)
+                    .font(.system(size: 11.5)).foregroundStyle(Palette.risk.ui)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(Palette.riskFill.ui.opacity(0.18))
+            }
             Rectangle().fill(Palette.line.ui).frame(height: 1)
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 16) {
-                        if asks.isEmpty && working.isEmpty && idle.isEmpty {
-                            VStack(spacing: 5) {
-                                Text("No chats running").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.text.ui)
-                                Text("Start a chat in Claude and it shows up here, with anything it needs from you.")
-                                    .font(.system(size: 11.5)).foregroundStyle(Palette.muted.ui).multilineTextAlignment(.center)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
-                        }
                         if !asks.isEmpty {
                             section("Needs you", asks.count) {
                                 ForEach(asks, id: \.key) { a in
@@ -1622,11 +1656,26 @@ struct SidePanelView: View {
                                 }
                             }
                         }
-                        if !working.isEmpty {
-                            section("Working", working.count) { ForEach(working) { ChatRow(s: $0) } }
-                        }
-                        if !idle.isEmpty {
-                            section("Your turn", idle.count) { ForEach(idle) { ChatRow(s: $0) } }
+                        tabBar([working.count + idle.count, store.skills.count, store.connectors.count])
+                        switch state.tab {
+                        case 1: skillsList
+                        case 2: connectorsList
+                        default:
+                            if asks.isEmpty && working.isEmpty && idle.isEmpty {
+                                VStack(spacing: 5) {
+                                    Text("No chats running").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.text.ui)
+                                    Text("Start a chat in Claude and it shows up here, with anything it needs from you.")
+                                        .font(.system(size: 11.5)).foregroundStyle(Palette.muted.ui).multilineTextAlignment(.center)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                            }
+                            if !working.isEmpty {
+                                section("Working", working.count) { ForEach(working) { ChatRow(s: $0) } }
+                            }
+                            if !idle.isEmpty {
+                                section("Your turn", idle.count) { ForEach(idle) { ChatRow(s: $0) } }
+                            }
                         }
                     }
                     .padding(12)
@@ -1674,6 +1723,72 @@ struct SidePanelView: View {
         .gesture(dragToMove)
         .contextMenu { menu }
         .help("Drag to move")
+    }
+
+    func tabBar(_ counts: [Int]) -> some View {
+        HStack(spacing: 2) {
+            ForEach(Array(["Chats", "Skills", "Connectors"].enumerated()), id: \.offset) { i, title in
+                Button { withAnimation(Self.spring) { state.tab = i } } label: {
+                    HStack(spacing: 4) {
+                        Text(title).font(.system(size: 12, weight: .semibold))
+                        Text("\(counts[i])").font(.system(size: 11, design: .monospaced)).opacity(0.7)
+                    }
+                    .foregroundStyle(state.tab == i ? Palette.text.ui : Palette.muted.ui)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 26)
+                    .background {
+                        if state.tab == i { Capsule().fill(Palette.control.ui).matchedGeometryEffect(id: "tab", in: tabPill) }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(Press())
+            }
+        }
+        .padding(3)
+        .background(Palette.surface.ui, in: Capsule())
+    }
+
+    /// Every installed skill, the ones your open chats use first. Click to type `/name ` into the chat.
+    var skillsList: some View {
+        let inUse = Set(store.sessions.flatMap(\.skills))
+        let skills = store.skills.sorted { (inUse.contains($0.name) ? 0 : 1, $0.name) < (inUse.contains($1.name) ? 0 : 1, $1.name) }
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("Click one to type it into your chat").font(.system(size: 11)).foregroundStyle(Palette.muted.ui)
+            ForEach(Array(stride(from: 0, to: skills.count, by: 2)), id: \.self) { i in
+                HStack(spacing: 6) {
+                    ForEach(skills[i..<min(i + 2, skills.count)]) { k in
+                        chip("/" + (k.name.split(separator: ":").last.map(String.init) ?? k.name), lit: inUse.contains(k.name),
+                             help: k.summary.isEmpty ? k.name : "\(k.name)\n\(k.summary)") { insertIntoChat("/\(k.name) ") }
+                    }
+                    if i + 1 >= skills.count { Spacer().frame(maxWidth: .infinity) }
+                }
+            }
+        }
+    }
+
+    var connectorsList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(store.connectors.isEmpty ? "No connectors found" : "Click one to type its name into your chat")
+                .font(.system(size: 11)).foregroundStyle(Palette.muted.ui)
+            ForEach(store.connectors, id: \.self) { c in chip(c, lit: false, help: c) { insertIntoChat(c + " ") } }
+        }
+    }
+
+    func chip(_ text: String, lit: Bool, help: String, _ tap: @escaping () -> Void) -> some View {
+        Button(action: tap) {
+            Text(text)
+                .font(.system(size: 11.5, weight: lit ? .semibold : .regular, design: .monospaced))
+                .foregroundStyle(lit ? Palette.accent.ui : Palette.text.ui)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .background(lit ? Palette.accent.ui.opacity(0.14) : Palette.surface.ui,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(Press())
+        .help(help)
     }
 
     func section<C: View>(_ title: String, _ n: Int, @ViewBuilder _ content: () -> C) -> some View {
@@ -1825,15 +1940,116 @@ struct ChatRow: View {
 
 // MARK: - App
 
+/// Most Macs have no Touch Bar; the API is still there on them, but TouchBarServer only runs where the hardware is.
+/// `defaults write dev.claudepet.app TouchBar -bool false` keeps ClaudePet off the Touch Bar on Macs that have one.
+func hasTouchBar() -> Bool {
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+    var size = 0
+    guard sysctl(&mib, 4, nil, &size, nil, 0) == 0 else { return false }
+    var procs = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.stride + 32)
+    size = procs.count * MemoryLayout<kinfo_proc>.stride
+    guard sysctl(&mib, 4, &procs, &size, nil, 0) == 0 else { return false }
+    return procs.prefix(size / MemoryLayout<kinfo_proc>.stride).contains { p in
+        withUnsafeBytes(of: p.kp_proc.p_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) } == "TouchBarServer"
+    }
+}
+
+func useTouchBar() -> Bool {
+    SystemBar.available && hasTouchBar() && (UserDefaults.standard.object(forKey: "TouchBar") as? Bool ?? true)
+}
+
+// MARK: - Hook setup (~/.claude/settings.json)
+
+let hookMessage = "Waiting for your answer in ClaudePet"
+let settingsFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json")
+
+/// `settings` with ClaudePet's PermissionRequest hook in place (pointing at `command`), or without it when `on` is false.
+/// Every other setting and hook is kept.
+func withHook(_ settings: [String: Any], command: String, on: Bool) -> [String: Any] {
+    let mine: [String: Any] = ["type": "command", "command": command, "timeout": 600, "statusMessage": hookMessage]
+    func ours(_ h: [String: Any]) -> Bool {
+        guard let c = h["command"] as? String else { return false }
+        return (c.contains("ClaudePet") || c.contains("PulseBar")) && c.hasSuffix(" --hook") // PulseBar: its old name
+    }
+    var hooks = settings["hooks"] as? [String: Any] ?? [:]
+    let groups = hooks["PermissionRequest"] as? [[String: Any]] ?? []
+    let found = groups.flatMap { $0["hooks"] as? [[String: Any]] ?? [] }.filter(ours)
+    if on, found.count == 1, NSDictionary(dictionary: found[0]).isEqual(to: mine) { return settings } // already right
+    if !on, found.isEmpty { return settings }
+    var kept: [[String: Any]] = groups.compactMap { g in
+        let hs = g["hooks"] as? [[String: Any]] ?? []
+        guard hs.contains(where: ours) else { return g }
+        let rest = hs.filter { !ours($0) }
+        if rest.isEmpty { return nil }
+        var g = g
+        g["hooks"] = rest
+        return g
+    }
+    if on { kept.append(["matcher": "*", "hooks": [mine]]) }
+    hooks["PermissionRequest"] = kept.isEmpty ? nil : kept
+    var out = settings
+    out["hooks"] = hooks.isEmpty ? nil : hooks
+    return out
+}
+
+/// Adds ClaudePet's hook to Claude's settings (or takes it out), so requests reach ClaudePet with no setup.
+/// Returns a problem to show in the panel, or nil.
+@discardableResult
+func syncHook(on: Bool, file: URL = settingsFile) -> String? {
+    let url = file.resolvingSymlinksInPath() // a dotfiles symlink stays a symlink
+    let old = try? Data(contentsOf: url)
+    var settings: [String: Any] = [:]
+    if let old, !old.isEmpty {
+        guard let obj = (try? JSONSerialization.jsonObject(with: old)) as? [String: Any] else {
+            return "Couldn't read ~/.claude/settings.json, so ClaudePet couldn't connect to Claude. The README shows how to add the hook by hand."
+        }
+        settings = obj
+    }
+    let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
+    let updated = withHook(settings, command: (exe.contains(" ") ? "\"\(exe)\"" : exe) + " --hook", on: on)
+    guard !NSDictionary(dictionary: updated).isEqual(to: settings) else { return nil }
+    do {
+        let backup = url.appendingPathExtension("bak-claudepet") // your settings from before ClaudePet first touched them
+        if let old, !FileManager.default.fileExists(atPath: backup.path) { try old.write(to: backup) }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try JSONSerialization.data(withJSONObject: updated, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        try (data + Data("\n".utf8)).write(to: url, options: .atomic)
+    } catch {
+        return "Couldn't update ~/.claude/settings.json: \(error.localizedDescription)"
+    }
+    return nil
+}
+
+/// Opens at login unless you switched it off in the panel's menu.
+func syncLoginItem() {
+    let want = UserDefaults.standard.object(forKey: "OpenAtLogin") as? Bool ?? true
+    let item = SMAppService.mainApp
+    do {
+        if want && item.status != .enabled { try item.register() }
+        if !want && item.status == .enabled { try item.unregister() }
+    } catch { NSLog("ClaudePet: login item: \(error)") }
+}
+
+/// Types text into the chat you're in. From another app, Claude comes forward first so it lands in the chat.
+@MainActor
+func insertIntoChat(_ s: String) {
+    guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier != claudeBundle,
+          let app = NSRunningApplication.runningApplications(withBundleIdentifier: claudeBundle).first else { return typeText(s) }
+    app.activate()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { MainActor.assumeIsolated { typeText(s) } }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var ui: TouchBarUI?
     var panel: PanelController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        syncLoginItem()
         let store = Store()
         panel = PanelController(store: store)
-        if SystemBar.available { ui = TouchBarUI(store: store) } else { NSLog("PulseBar: no Touch Bar API here; panel only") }
+        if let state = panel?.state { state.problem = syncHook(on: state.hookOn) }
+        if useTouchBar() { ui = TouchBarUI(store: store) } // every other Mac gets the panel only
     }
 }
 
@@ -1871,10 +2087,11 @@ func dump() {
     }
     print("\(loadSkills().count) skills installed")
     print("connectors: \(loadConnectors().joined(separator: ", "))")
+    print("touch bar: \(hasTouchBar() ? "yes" : "no")   open at login: \(SMAppService.mainApp.status == .enabled ? "on" : "off")")
 }
 
 func selfCheck() {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("pulsebar-check.jsonl")
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("claudepet-check.jsonl")
     func line(_ o: [String: Any]) -> String {
         String(data: try! JSONSerialization.data(withJSONObject: o), encoding: .utf8)! + "\n"
     }
@@ -1922,7 +2139,7 @@ func selfCheck() {
     precondition(SystemBar.available, "Touch Bar calls missing")
 
     // Gate: request in, answer back, same binary on both ends; nothing listening = normal prompt.
-    let sock = "/tmp/pulsebar-check-\(getpid()).sock"
+    let sock = "/tmp/claudepet-check-\(getpid()).sock"
     guard let server = gateListen(sock) else { preconditionFailure("gate listen") }
     Thread.detachNewThread {
         let c = accept(server, nil, nil)
@@ -1935,12 +2152,39 @@ func selfCheck() {
     close(server)
     unlink(sock)
     precondition(gateAsk(sock, ["tool": "Bash"], wait: 1) == nil, "no app listening falls back")
+    // the hook goes in once, keeps everything else, moves with the app, and comes out cleanly
+    let other: [String: Any] = ["type": "command", "command": "afplay ding.aiff"]
+    let before: [String: Any] = ["theme": "dark", "hooks": ["PreToolUse": [["matcher": "Bash", "hooks": [other]]],
+                                                          "PermissionRequest": [["matcher": "Bash", "hooks": [other]]]]]
+    let on1 = withHook(before, command: "/a/ClaudePet --hook", on: true)
+    precondition(NSDictionary(dictionary: withHook(on1, command: "/a/ClaudePet --hook", on: true)).isEqual(to: on1))
+    let moved = withHook(on1, command: "/b/ClaudePet --hook", on: true)
+    let pr = (moved["hooks"] as! [String: Any])["PermissionRequest"] as! [[String: Any]]
+    precondition(pr.count == 2 && (pr[1]["hooks"] as! [[String: Any]])[0]["command"] as? String == "/b/ClaudePet --hook")
+    precondition(NSDictionary(dictionary: withHook(moved, command: "/b/ClaudePet --hook", on: false)).isEqual(to: before))
+    precondition(withHook(["theme": "dark"], command: "/a/ClaudePet --hook", on: false).count == 1)
+    let old: [String: Any] = ["hooks": ["PermissionRequest": [["matcher": "*", "hooks": [["type": "command", "command": "/x/PulseBar --hook"]]]]]]
+    let renamed = (withHook(old, command: "/a/ClaudePet --hook", on: true)["hooks"] as! [String: Any])["PermissionRequest"] as! [[String: Any]]
+    precondition(renamed.count == 1, "the entry from its old name is replaced, not doubled")
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("claudepet-settings-\(getpid()).json")
+    try! Data(#"{"theme": "dark", "env": {"A": "1"}}"#.utf8).write(to: tmp)
+    precondition(syncHook(on: true, file: tmp) == nil)
+    let written = try! JSONSerialization.jsonObject(with: Data(contentsOf: tmp)) as! [String: Any]
+    precondition(written["theme"] as? String == "dark" && written["hooks"] != nil)
+    precondition(FileManager.default.fileExists(atPath: tmp.path + ".bak-claudepet"))
+    precondition(syncHook(on: false, file: tmp) == nil)
+    precondition((try! JSONSerialization.jsonObject(with: Data(contentsOf: tmp)) as! [String: Any])["hooks"] == nil)
+    try! Data("{ not json".utf8).write(to: tmp)
+    precondition(syncHook(on: true, file: tmp) != nil && (try! String(contentsOf: tmp)) == "{ not json") // never clobbers
+    try? FileManager.default.removeItem(at: tmp)
+    try? FileManager.default.removeItem(atPath: tmp.path + ".bak-claudepet")
+
     // every text colour on the fill it sits on stays readable (WCAG AA, 4.5:1)
     for (fg, bg) in [(Palette.text, Palette.accentFill), (Palette.text, Palette.allowFill), (Palette.text, Palette.riskFill),
                      (Palette.text, Palette.control), (Palette.text, Palette.raised), (Palette.muted, Palette.surface),
                      (Palette.accent, Palette.surface), (Palette.risk, Palette.surface), (Palette.working, Palette.surface)] {
-        assert(contrast(fg, bg) >= 4.5, "contrast \(contrast(fg, bg))")
+        precondition(contrast(fg, bg) >= 4.5, "contrast \(contrast(fg, bg))")
     }
-    assert(Palette.chats.allSatisfy { contrast($0, Palette.surface) >= 3 }, "chat dots too dark")
+    precondition(Palette.chats.allSatisfy { contrast($0, Palette.surface) >= 3 }, "chat dots too dark")
     print("ok")
 }
