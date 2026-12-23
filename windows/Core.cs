@@ -434,6 +434,34 @@ public static class Core
         "docker rm", "kubectl delete", "brew uninstall", "winget uninstall" };
     static readonly string[] RiskyToolWords = { "delete", "remove", "trash", "send", "forward", "publish", "share", "drop", "push" };
 
+    /// Words of one command, quoted text kept whole: `R="a b" mkdir x` → [`R="a b"`, `mkdir`, `x`]
+    public static List<string> ShellWords(string s)
+    {
+        var words = new List<string>();
+        var cur = new StringBuilder();
+        char? quote = null;
+        foreach (char ch in s)
+        {
+            if (quote is char q)
+            {
+                cur.Append(ch);
+                if (ch == q) quote = null;
+            }
+            else if (ch is '"' or '\'')
+            {
+                quote = ch;
+                cur.Append(ch);
+            }
+            else if (char.IsWhiteSpace(ch))
+            {
+                if (cur.Length > 0) { words.Add(cur.ToString()); cur.Clear(); }
+            }
+            else cur.Append(ch);
+        }
+        if (cur.Length > 0) words.Add(cur.ToString());
+        return words;
+    }
+
     /// `cd x && git add . && git commit -m "a && b" | tee log` → ["git add", "git commit", "tee"]
     public static List<string> CommandHeads(string command)
     {
@@ -466,10 +494,10 @@ public static class Core
         var heads = new List<string>();
         foreach (var p in parts)
         {
-            var words = p.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).ToList();
+            var words = ShellWords(p);
             while (words.Count > 0 && words[0].Contains('=') && !words[0].StartsWith('-')) words.RemoveAt(0); // FOO=1 cmd
             if (words.Count == 0) continue;
-            var head = Paths.LastPart(words[0]);
+            var head = Paths.LastPart(words[0].Trim('"', '\''));
             if (head is "cd" or "Set-Location") continue;
             var rest = words.Skip(1).ToList();
             if (head == "sudo" && rest.Count > 0)
@@ -537,13 +565,16 @@ public static class Hooks
         return c.EndsWith(" --hook") || (h?["args"] is JsonArray a && a.Any(x => Json.Str(x) == "--hook"));
     }
 
+    /// A day: a request keeps its Allow / Deny however long you are away.
+    public const int Timeout = 86400;
+
     /// The hook in exec form (program + args, no shell), so the path needs no quoting in Git Bash or PowerShell.
     public static JsonObject Entry(string exe) => new()
     {
         ["type"] = "command",
         ["command"] = exe,
         ["args"] = new JsonArray("--hook"),
-        ["timeout"] = 600,
+        ["timeout"] = Timeout,
         ["statusMessage"] = Message,
     };
 
@@ -815,6 +846,10 @@ public static class CoreCheck
               "command heads");
         Check(Core.CommandHeads("FOO=1 npm run build 2>&1 | tee log ⏎ git -C /repo status").SequenceEqual(new[] { "npm run", "tee", "git status" }),
               "command heads with env and -C");
+        Check(Core.CommandHeads("R=\"$HOME/B-roll/2026 recap\" ⏎ mkdir -p \"$R/more\"; mv \"a b.mov\" \"$R/more/\"").SequenceEqual(new[] { "mkdir", "mv" }),
+              "a quoted folder name is not a command");
+        Check(Hooks.Entry("C:\\x\\ClaudePet.exe")["timeout"]?.GetValue<int>() == Hooks.Timeout && Hooks.Timeout >= 3600,
+              "a held request waits long enough for you to come back");
         Check(Core.Headline("Bash", "sudo rm -rf /tmp/x") == new Headline("Run", "sudo rm", true), "sudo rm is risky");
         Check(!Core.Headline("Bash", "ls -la").Risky && Core.Headline("Bash", "git push").Risky, "risk");
         Check(Core.Headline("Bash", "Remove-Item C:\\x -Recurse").Risky, "PowerShell delete is risky");

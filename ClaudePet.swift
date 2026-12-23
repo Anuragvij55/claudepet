@@ -254,7 +254,8 @@ func frontmatter(_ text: String) -> (String?, String?) {
 
 let gateDir = home.appendingPathComponent(".claudepet")
 let gatePath = gateDir.appendingPathComponent("gate.sock").path
-let hookWait: TimeInterval = 590 // under the hook's 600s timeout, so the hook never errors out
+let hookTimeout = 86400 // a day: a request keeps its Allow / Deny however long you are away
+let hookWait = TimeInterval(hookTimeout - 10) // just under the hook's timeout, so the hook never errors out
 
 struct Held: Identifiable, Equatable {
     let id: Int
@@ -417,6 +418,26 @@ let riskyHeads: Set<String> = ["rm", "rmdir", "sudo", "dd", "mkfs", "chmod", "ch
                                "docker rm", "kubectl delete", "brew uninstall"]
 let riskyToolWords = ["delete", "remove", "trash", "send", "forward", "publish", "share", "drop", "push"]
 
+/// Words of one command, quoted text kept whole: `R="a b" mkdir x` → [`R="a b"`, `mkdir`, `x`]
+func shellWords(_ s: String) -> [String] {
+    var out: [String] = [], cur = "", quote: Character?
+    for ch in s {
+        if let q = quote {
+            cur.append(ch)
+            if ch == q { quote = nil }
+        } else if ch == "\"" || ch == "'" {
+            quote = ch
+            cur.append(ch)
+        } else if ch.isWhitespace {
+            if !cur.isEmpty { out.append(cur); cur = "" }
+        } else {
+            cur.append(ch)
+        }
+    }
+    if !cur.isEmpty { out.append(cur) }
+    return out
+}
+
 /// `cd x && git add . && git commit -m "a && b" | tee log` → ["git add", "git commit", "tee"]
 func commandHeads(_ command: String) -> [String] {
     var parts: [String] = [], cur = "", quote: Character?
@@ -442,9 +463,10 @@ func commandHeads(_ command: String) -> [String] {
     parts.append(cur)
     var heads: [String] = []
     for p in parts {
-        var words = p.split(whereSeparator: \.isWhitespace).map(String.init)
+        var words = shellWords(p)
         while let w = words.first, w.contains("="), !w.hasPrefix("-") { words.removeFirst() } // FOO=1 cmd
-        guard var head = words.first.map({ ($0 as NSString).lastPathComponent }), head != "cd" else { continue }
+        guard var head = words.first.map({ ($0.trimmingCharacters(in: ["\"", "'"]) as NSString).lastPathComponent }),
+              head != "cd" else { continue }
         var rest = words.dropFirst()
         if head == "sudo", let next = rest.first {
             head += " " + (next as NSString).lastPathComponent
@@ -1120,6 +1142,7 @@ final class TouchBarUI: NSObject, NSTouchBarDelegate {
     @objc func petTapped() {
         store.seenAt = Date()
         mode = store.asks.isEmpty ? .home : .asks
+        currentKey = (store.asks.first { $0.held != nil } ?? store.asks.first)?.key // Allow / Deny first
         shownKey = nil
         render()
         show()
@@ -1147,7 +1170,9 @@ final class TouchBarUI: NSObject, NSTouchBarDelegate {
         seenAsks = Set(asks.map(\.key))
         if let fresh {
             pet.entered = now // walk in
-            if mode != .asks || !asks.contains(where: { $0.key == currentKey }) {
+            let reading = asks.first { $0.key == currentKey }
+            // Jump to the new one, unless you're reading another you can answer here.
+            if mode != .asks || reading == nil || (reading?.held == nil && asks[fresh].held != nil) {
                 mode = .asks
                 askIndex = fresh
                 currentKey = asks[fresh].key
@@ -1417,19 +1442,21 @@ func contrast(_ a: NSColor, _ b: NSColor) -> CGFloat {
 // MARK: - Side panel (right edge of the screen; never takes focus from the chat you're typing in)
 
 final class SidePanel: NSPanel {
-    override var canBecomeKey: Bool { false }
+    override var canBecomeKey: Bool { true } // only for the search box: see becomesKeyOnlyIfNeeded
     override var canBecomeMain: Bool { false }
 }
 
 final class FirstClickHost<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true } // a click works without switching apps
+    override var needsPanelToBecomeKey: Bool { false } // buttons never take the keyboard; the search box does
 }
 
 final class PanelState: ObservableObject {
     @Published var mini = UserDefaults.standard.bool(forKey: "PanelMinimised") { // shrunk to the pet bubble
         didSet { UserDefaults.standard.set(mini, forKey: "PanelMinimised") }
     }
-    @Published var tab = 0 // Chats, Skills, Connectors
+    @Published var tab = 0 { didSet { if tab != oldValue { query = "" } } } // Chats, Skills, Connectors
+    @Published var query = "" // the search box: filters the open tab
     @Published var openAtLogin = UserDefaults.standard.object(forKey: "OpenAtLogin") as? Bool ?? true {
         didSet { UserDefaults.standard.set(openAtLogin, forKey: "OpenAtLogin"); syncLoginItem() }
     }
@@ -1471,6 +1498,7 @@ final class PanelController {
     init(store: Store) {
         self.store = store
         panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true // clicking a button leaves your chat the keyboard
         panel.level = .floating
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
@@ -1717,7 +1745,11 @@ struct SidePanelView: View {
                                 }
                             }
                         }
-                        tabBar([working.count + idle.count, store.skills.count, store.connectors.count])
+                        let counts = [working.count + idle.count, store.skills.count, store.connectors.count]
+                        tabBar(counts)
+                        if counts[state.tab] > 0 {
+                            SearchField(text: $state.query, prompt: ["Search chats", "Search skills", "Search connectors"][state.tab])
+                        }
                         switch state.tab {
                         case 1: skillsList
                         case 2: connectorsList
@@ -1731,11 +1763,13 @@ struct SidePanelView: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 10)
                             }
-                            if !working.isEmpty {
-                                section("Working", working.count) { ForEach(working) { ChatRow(s: $0) } }
+                            let w = working.filter(matches), y = idle.filter(matches)
+                            if !working.isEmpty || !idle.isEmpty, w.isEmpty, y.isEmpty { noMatch("chats") }
+                            if !w.isEmpty {
+                                section("Working", w.count) { ForEach(w) { ChatRow(s: $0) } }
                             }
-                            if !idle.isEmpty {
-                                section("Your turn", idle.count) { ForEach(idle) { ChatRow(s: $0) } }
+                            if !y.isEmpty {
+                                section("Your turn", y.count) { ForEach(y) { ChatRow(s: $0) } }
                             }
                         }
                     }
@@ -1809,12 +1843,31 @@ struct SidePanelView: View {
         .background(Palette.surface.ui, in: Capsule())
     }
 
+    /// The search box's words, lowercased; every one must appear somewhere in `fields`.
+    func found(_ fields: String...) -> Bool {
+        let words = state.query.lowercased().split(whereSeparator: \.isWhitespace)
+        let text = fields.joined(separator: " ").lowercased()
+        return words.allSatisfy { text.contains($0) }
+    }
+
+    func matches(_ s: Session) -> Bool { found(s.name, s.folder, s.activity?.detail ?? "") }
+
+    func noMatch(_ what: String) -> some View {
+        Text("No \(what) match \u{201C}\(state.query)\u{201D}")
+            .font(.system(size: 11.5)).foregroundStyle(Palette.muted.ui)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+    }
+
     /// Every installed skill, the ones your open chats use first. Click to type `/name ` into the chat.
     var skillsList: some View {
         let inUse = Set(store.sessions.flatMap(\.skills))
-        let skills = store.skills.sorted { (inUse.contains($0.name) ? 0 : 1, $0.name) < (inUse.contains($1.name) ? 0 : 1, $1.name) }
+        let skills = store.skills.filter { found($0.name, $0.summary) }.sorted { (inUse.contains($0.name) ? 0 : 1, $0.name) < (inUse.contains($1.name) ? 0 : 1, $1.name) }
         return VStack(alignment: .leading, spacing: 6) {
-            Text("Click one to type it into your chat").font(.system(size: 11)).foregroundStyle(Palette.muted.ui)
+            if skills.isEmpty, !store.skills.isEmpty { noMatch("skills") } else {
+                Text(store.skills.isEmpty ? "No skills found" : "Click one to type it into your chat")
+                    .font(.system(size: 11)).foregroundStyle(Palette.muted.ui)
+            }
             ForEach(Array(stride(from: 0, to: skills.count, by: 2)), id: \.self) { i in
                 HStack(spacing: 6) {
                     ForEach(skills[i..<min(i + 2, skills.count)]) { k in
@@ -1828,10 +1881,13 @@ struct SidePanelView: View {
     }
 
     var connectorsList: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(store.connectors.isEmpty ? "No connectors found" : "Click one to type its name into your chat")
-                .font(.system(size: 11)).foregroundStyle(Palette.muted.ui)
-            ForEach(store.connectors, id: \.self) { c in chip(c, lit: false, help: c) { insertIntoChat(c + " ") } }
+        let list = store.connectors.filter { found($0) }
+        return VStack(alignment: .leading, spacing: 6) {
+            if !store.connectors.isEmpty && list.isEmpty { noMatch("connectors") } else {
+                Text(store.connectors.isEmpty ? "No connectors found" : "Click one to type its name into your chat")
+                    .font(.system(size: 11)).foregroundStyle(Palette.muted.ui)
+            }
+            ForEach(list, id: \.self) { c in chip(c, lit: false, help: c) { insertIntoChat(c + " ") } }
         }
     }
 
@@ -1861,6 +1917,63 @@ struct SidePanelView: View {
             content()
         }
     }
+}
+
+/// Click to type; Esc clears it. The panel has the keyboard only while this box does.
+struct SearchField: View {
+    @Binding var text: String
+    let prompt: String
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Palette.muted.ui)
+            TextField("", text: $text, prompt: Text(prompt).foregroundColor(Palette.muted.ui))
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(Palette.text.ui)
+                .focused($focused)
+                .onExitCommand { // Esc clears; Esc again hands the keyboard back to your chat
+                    if !text.isEmpty { text = ""; return }
+                    focused = false
+                    giveBackKeyboard()
+                }
+            if !text.isEmpty {
+                Button { text = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Palette.muted.ui)
+                }
+                .buttonStyle(Press())
+                .help("Clear")
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 28)
+        .background(Palette.surface.ui, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .strokeBorder(focused ? Palette.accent.ui.opacity(0.55) : Color.white.opacity(0.08)))
+        .contentShape(Rectangle())
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { n in
+            if n.object is SidePanel { focused = false } // you clicked back into your chat
+        }
+        .simultaneousGesture(TapGesture().onEnded {
+            sidePanel?.makeKey() // the one time the panel takes the keyboard: you clicked here to type
+            focused = true
+        })
+    }
+}
+
+var sidePanel: NSWindow? { NSApp.windows.first { $0 is SidePanel } }
+
+/// The panel never activates ClaudePet, so the app you were typing in is still the active one;
+/// stepping the panel out and back in hands that app its keyboard again.
+func giveBackKeyboard() {
+    guard let p = sidePanel, p.isKeyWindow else { return }
+    p.orderOut(nil)
+    p.orderFrontRegardless()
 }
 
 struct AskCard: View {
@@ -2027,7 +2140,7 @@ let settingsFile = FileManager.default.homeDirectoryForCurrentUser.appendingPath
 /// `settings` with ClaudePet's PermissionRequest hook in place (pointing at `command`), or without it when `on` is false.
 /// Every other setting and hook is kept.
 func withHook(_ settings: [String: Any], command: String, on: Bool) -> [String: Any] {
-    let mine: [String: Any] = ["type": "command", "command": command, "timeout": 600, "statusMessage": hookMessage]
+    let mine: [String: Any] = ["type": "command", "command": command, "timeout": hookTimeout, "statusMessage": hookMessage]
     func ours(_ h: [String: Any]) -> Bool {
         guard let c = h["command"] as? String else { return false }
         return (c.contains("ClaudePet") || c.contains("PulseBar")) && c.hasSuffix(" --hook") // PulseBar: its old name
@@ -2184,6 +2297,8 @@ func selfCheck() {
     precondition(commandHeads("cd /x && git add a.swift && git commit -m \"a && b; c\" && git push origin main")
                  == ["git add", "git commit", "git push"], "quoted && is not a separator")
     precondition(commandHeads("FOO=1 npm run build 2>&1 | tee log ⏎ git -C /repo status") == ["npm run", "tee", "git status"])
+    precondition(commandHeads("R=\"$HOME/B-roll/2026 recap\" ⏎ mkdir -p \"$R/more\"; mv \"a b.mov\" \"$R/more/\"") == ["mkdir", "mv"],
+                 "a quoted folder name is not a command")
     precondition(headline("Bash", "sudo rm -rf /tmp/x") == Headline(verb: "Run", key: "sudo rm", risky: true))
     precondition(!headline("Bash", "ls -la").risky)
     precondition(headline("Bash", "git push origin main").risky)

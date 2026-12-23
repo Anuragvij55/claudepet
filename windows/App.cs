@@ -573,6 +573,12 @@ sealed class SidePanel : Window
     string sig = "";
     HashSet<string> seen = new();
     int tab; // Chats, Skills, Connectors
+    // Built once and never taken out of the window, so typing in the search box survives every refresh.
+    readonly ContentControl headerHost = new(), problemHost = new(), asksHost = new(), tabsHost = new(), listHost = new();
+    readonly Border searchBox;
+    readonly TextBox search = new();
+    readonly TextBlock searchHint = Ui.T("", 12, Palette.Muted);
+    IntPtr hadKeyboard; // the window you were typing in before you clicked the search box
     bool shown, dragging;
     DateTime entered = DateTime.MinValue, happyUntil = DateTime.MinValue;
     int frame;
@@ -619,12 +625,19 @@ sealed class SidePanel : Window
             Child = stack,
             Effect = new DropShadowEffect { BlurRadius = 24, ShadowDepth = 6, Direction = 270, Opacity = 0.45, Color = Colors.Black },
         };
+        searchBox = SearchBox();
+        stack.Children.Add(headerHost);
+        stack.Children.Add(problemHost);
+        stack.Children.Add(new Border { Height = 1, Background = Ui.B("#FFFFFF", 0.08) });
+        stack.Children.Add(scroll);
+        var body = new StackPanel { Margin = new Thickness(12, 12, 12, 4) };
+        foreach (var e in new FrameworkElement[] { asksHost, tabsHost, searchBox, listHost }) body.Children.Add(e);
+        foreach (var c in new[] { headerHost, problemHost, asksHost, tabsHost, listHost }) c.Focusable = c.IsTabStop = false;
+        scroll.Content = body;
         // Clicks work, but the panel never becomes the active window, so your chat keeps the keyboard.
-        SourceInitialized += (_, _) =>
-        {
-            var h = new WindowInteropHelper(this).Handle;
-            Win.SetWindowLong(h, Win.GWL_EXSTYLE, Win.GetWindowLong(h, Win.GWL_EXSTYLE) | Win.WS_EX_NOACTIVATE | Win.WS_EX_TOOLWINDOW);
-        };
+        // The one exception: you click the search box to type in it.
+        SourceInitialized += (_, _) => NoActivate(true);
+        Deactivated += (_, _) => NoActivate(true); // you clicked back into your chat
         SizeChanged += (_, _) => Place();
         store.Changed += () => Render();
         var t = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(42) };
@@ -799,36 +812,37 @@ sealed class SidePanel : Window
             return;
         }
         var offset = scroll.VerticalOffset;
-        stack.Children.Clear();
-        stack.Children.Add(Header(asks.Count));
-        if (problem != null)
-            stack.Children.Add(new Border
-            {
-                Background = Ui.B(Palette.RiskFill, 0.18),
-                Padding = new Thickness(12, 8, 12, 8),
-                Child = Ui.T(problem, 11.5, Palette.Risk, wrap: true),
-            });
-        stack.Children.Add(new Border { Height = 1, Background = Ui.B("#FFFFFF", 0.08) });
-
-        var body = new StackPanel { Margin = new Thickness(12, 12, 12, 4) };
-        if (asks.Count > 0) body.Children.Add(Section("Needs you", asks.Count, asks.Select(a => AskCard(a, fresh.Contains(a.Key)))));
+        headerHost.Content = Header(asks.Count);
+        problemHost.Content = problem == null ? null : new Border
+        {
+            Background = Ui.B(Palette.RiskFill, 0.18),
+            Padding = new Thickness(12, 8, 12, 8),
+            Child = Ui.T(problem, 11.5, Palette.Risk, wrap: true),
+        };
+        asksHost.Content = asks.Count > 0 ? Section("Needs you", asks.Count, asks.Select(a => AskCard(a, fresh.Contains(a.Key)))) : null;
         var held = store.HeldList.Select(h => h.Sid).ToHashSet();
         var working = store.Sessions.Where(s => s.Status == "busy" && !held.Contains(s.Sid)).ToList();
         var idle = store.Sessions.Where(s => s.Status == "idle" && !held.Contains(s.Sid)).ToList();
-        body.Children.Add(Tabs(working.Count + idle.Count));
+        var counts = new[] { working.Count + idle.Count, store.Skills.Count, store.Connectors.Count };
+        tabsHost.Content = Tabs(counts[0]);
+        searchBox.Visibility = counts[tab] > 0 ? Visibility.Visible : Visibility.Collapsed;
+        searchHint.Text = new[] { "Search chats", "Search skills", "Search connectors" }[tab];
+        var list = new StackPanel();
         switch (tab)
         {
-            case 1: body.Children.Add(SkillsList()); break;
-            case 2: body.Children.Add(ConnectorsList()); break;
+            case 1: list.Children.Add(SkillsList()); break;
+            case 2: list.Children.Add(ConnectorsList()); break;
             default:
-                if (asks.Count == 0 && working.Count == 0 && idle.Count == 0) body.Children.Add(Empty());
-                if (working.Count > 0) body.Children.Add(Section("Working", working.Count, working.Select(ChatRow)));
-                if (idle.Count > 0) body.Children.Add(Section("Your turn", idle.Count, idle.Select(ChatRow)));
+                if (asks.Count == 0 && working.Count == 0 && idle.Count == 0) list.Children.Add(Empty());
+                var w = working.Where(Matches).ToList();
+                var y = idle.Where(Matches).ToList();
+                if (counts[0] > 0 && w.Count == 0 && y.Count == 0) list.Children.Add(NoMatch("chats"));
+                if (w.Count > 0) list.Children.Add(Section("Working", w.Count, w.Select(ChatRow)));
+                if (y.Count > 0) list.Children.Add(Section("Your turn", y.Count, y.Select(ChatRow)));
                 break;
         }
-        scroll.Content = body;
-        stack.Children.Add(scroll);
-        Content = card;
+        listHost.Content = list;
+        if (Content != card) Content = card;
         scroll.ScrollToVerticalOffset(offset);
     }
 
@@ -1020,6 +1034,7 @@ sealed class SidePanel : Window
             g.Children.Add(Ui.Btn(label, tab == i ? Ui.B(Palette.Control) : Brushes.Transparent, () =>
             {
                 tab = k;
+                search.Text = "";
                 Render(true);
             }, pad: new Thickness(4, 5, 4, 6)));
         }
@@ -1144,6 +1159,112 @@ sealed class SidePanel : Window
         return p;
     }
 
+    /// Every word in the search box appears somewhere in `fields`, ignoring case.
+    bool Found(params string?[] fields)
+    {
+        var text = string.Join(" ", fields).ToLowerInvariant();
+        return search.Text.ToLowerInvariant().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).All(text.Contains);
+    }
+
+    bool Matches(Session s) => Found(s.Name, s.Folder, s.Activity?.Detail);
+
+    FrameworkElement NoMatch(string what)
+    {
+        var t = Ui.T($"No {what} match \u201C{search.Text}\u201D", 11.5, Palette.Muted);
+        t.HorizontalAlignment = HorizontalAlignment.Center;
+        t.Margin = new Thickness(0, 4, 0, 10);
+        return t;
+    }
+
+    /// Click to type; Esc clears it, Esc again hands the keyboard back to your chat.
+    Border SearchBox()
+    {
+        search.Background = Brushes.Transparent;
+        search.BorderThickness = new Thickness(0);
+        search.Foreground = Ui.B(Palette.Text);
+        search.CaretBrush = Ui.B(Palette.Text);
+        search.SelectionBrush = Ui.B(Palette.Accent, 0.4);
+        search.FontFamily = Ui.Sans;
+        search.FontSize = 12;
+        search.Padding = new Thickness(0);
+        search.VerticalContentAlignment = VerticalAlignment.Center;
+        searchHint.IsHitTestVisible = false;
+        searchHint.Margin = new Thickness(2, 0, 0, 0);
+        var clear = Ui.Btn(Ui.Glyph(Cancel, 9, Palette.Muted), Brushes.Transparent, () => search.Text = "",
+                           pad: new Thickness(6, 2, 2, 2), tip: "Clear");
+        clear.Visibility = Visibility.Collapsed;
+        var glass = Ui.Glyph("\uE721", 11, Palette.Muted);
+        glass.Margin = new Thickness(0, 0, 7, 0);
+        var g = new Grid();
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.Children.Add(glass);
+        var field = new Grid();
+        field.Children.Add(searchHint);
+        field.Children.Add(search);
+        Grid.SetColumn(field, 1);
+        g.Children.Add(field);
+        Grid.SetColumn(clear, 2);
+        g.Children.Add(clear);
+        var box = new Border
+        {
+            Background = Ui.B(Palette.Surface),
+            BorderBrush = Ui.B("#FFFFFF", 0.08),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(9, 0, 6, 0),
+            Height = 28,
+            Margin = new Thickness(0, 0, 0, 12),
+            Cursor = Cursors.IBeam,
+            Child = g,
+        };
+        box.PreviewMouseLeftButtonDown += (_, _) => TakeKeyboard();
+        search.TextChanged += (_, _) =>
+        {
+            searchHint.Visibility = search.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            clear.Visibility = search.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            Render(true);
+        };
+        search.GotKeyboardFocus += (_, _) => box.BorderBrush = Ui.B(Palette.Accent, 0.55);
+        search.LostKeyboardFocus += (_, _) => box.BorderBrush = Ui.B("#FFFFFF", 0.08);
+        search.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Escape) return;
+            e.Handled = true;
+            if (search.Text.Length > 0) search.Text = "";
+            else GiveBackKeyboard();
+        };
+        return box;
+    }
+
+    void NoActivate(bool on)
+    {
+        var h = new WindowInteropHelper(this).Handle;
+        if (h == IntPtr.Zero) return;
+        int style = Win.GetWindowLong(h, Win.GWL_EXSTYLE) | Win.WS_EX_TOOLWINDOW;
+        Win.SetWindowLong(h, Win.GWL_EXSTYLE, on ? style | Win.WS_EX_NOACTIVATE : style & ~Win.WS_EX_NOACTIVATE);
+    }
+
+    /// The one time the panel takes the keyboard: you clicked the search box to type.
+    void TakeKeyboard()
+    {
+        if (IsActive) return;
+        var front = Win.GetForegroundWindow();
+        if (front != new WindowInteropHelper(this).Handle) hadKeyboard = front;
+        NoActivate(false);
+        Activate();
+        search.Focus();
+    }
+
+    void GiveBackKeyboard()
+    {
+        Keyboard.ClearFocus();
+        NoActivate(true);
+        if (hadKeyboard != IntPtr.Zero) Win.SetForegroundWindow(hadKeyboard);
+        hadKeyboard = IntPtr.Zero;
+    }
+
     static TextBlock Hint(string text)
     {
         var t = Ui.T(text, 11, Palette.Muted);
@@ -1179,7 +1300,9 @@ sealed class SidePanel : Window
         var p = new StackPanel();
         p.Children.Add(Hint(store.Skills.Count == 0 ? "No skills found" : "Click one to type it into your chat"));
         var g = new UniformGrid { Columns = 2 };
-        foreach (var k in store.Skills.OrderBy(k => inUse.Contains(k.Name) ? 0 : 1).ThenBy(k => k.Name, StringComparer.OrdinalIgnoreCase))
+        var shown = store.Skills.Where(k => Found(k.Name, k.Summary)).ToList();
+        if (store.Skills.Count > 0 && shown.Count == 0) { p.Children.Clear(); p.Children.Add(NoMatch("skills")); }
+        foreach (var k in shown.OrderBy(k => inUse.Contains(k.Name) ? 0 : 1).ThenBy(k => k.Name, StringComparer.OrdinalIgnoreCase))
             g.Children.Add(Chip("/" + k.Name.Split(':').Last(), inUse.Contains(k.Name),
                                 k.Summary.Length == 0 ? k.Name : k.Name + "\n" + k.Summary, () => ClaudeApp.Insert("/" + k.Name + " ")));
         p.Children.Add(g);
@@ -1190,7 +1313,9 @@ sealed class SidePanel : Window
     {
         var p = new StackPanel();
         p.Children.Add(Hint(store.Connectors.Count == 0 ? "No connectors found" : "Click one to type its name into your chat"));
-        foreach (var c in store.Connectors) p.Children.Add(Chip(c, false, c, () => ClaudeApp.Insert(c + " ")));
+        var shown = store.Connectors.Where(c => Found(c)).ToList();
+        if (store.Connectors.Count > 0 && shown.Count == 0) { p.Children.Clear(); p.Children.Add(NoMatch("connectors")); }
+        foreach (var c in shown) p.Children.Add(Chip(c, false, c, () => ClaudeApp.Insert(c + " ")));
         return p;
     }
 

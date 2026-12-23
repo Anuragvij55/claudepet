@@ -23,7 +23,7 @@ public static class Gate
     public static string PipeName =>
         Environment.GetEnvironmentVariable("CLAUDEPET_PIPE") is { Length: > 0 } p ? p : "claudepet-gate-" + Environment.UserName;
 
-    static readonly TimeSpan HookWait = TimeSpan.FromSeconds(590); // under the hook's 600s timeout, so the hook never errors out
+    static readonly TimeSpan HookWait = TimeSpan.FromSeconds(Hooks.Timeout - 10); // just under the hook's timeout, so the hook never errors out
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
