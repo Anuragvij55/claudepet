@@ -1520,11 +1520,20 @@ final class PanelController {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
                                                           object: nil, queue: .main) { [weak self] n in
             let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated { self?.rejoin() }
             guard app?.bundleIdentifier == claudeBundle else { return }
             MainActor.assumeIsolated {
                 guard let self, let s = claudeScreen(), s != self.screen else { return }
                 self.screen = s
                 self.place()
+            }
+        }
+        // A full-screen app has a Space of its own: step back in front whenever you change Space,
+        // and show up or step away as Claude opens and quits.
+        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didLaunchApplicationNotification,
+                     NSWorkspace.didTerminateApplicationNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.rejoin() }
             }
         }
         sub = store.objectWillChange.sink { [weak self] _ in
@@ -1566,16 +1575,28 @@ final class PanelController {
         if !keys.subtracting(seen).isEmpty { pet.entered = Date() } // a new request: the pet walks in (minimised stays minimised)
         seen = keys
         pet.mood = !keys.isEmpty ? .alert : !store.auto.isEmpty ? .cool : !store.working.isEmpty ? .walk : .idle
-        if !store.sessions.isEmpty || !keys.isEmpty {
+        if wanted {
             show(true)
-        } else if shown { // no chats open: fade away, unless one turns up in the next few seconds
+        } else if shown { // Claude closed and no chats: fade away, unless one turns up in the next few seconds
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self, self.store.sessions.isEmpty, self.store.asks.isEmpty else { return }
+                    guard let self, !self.wanted else { return }
                     self.show(false)
                 }
             }
         }
+    }
+
+    /// Shown while Claude is open or any chat is (a chat in a terminal counts too).
+    var wanted: Bool {
+        !store.sessions.isEmpty || !store.held.isEmpty
+            || !NSRunningApplication.runningApplications(withBundleIdentifier: claudeBundle).isEmpty
+    }
+
+    /// Back in front on the Space you're on now, full-screen ones included.
+    func rejoin() {
+        changed()
+        if shown { panel.orderFrontRegardless() }
     }
 
     func show(_ on: Bool) {

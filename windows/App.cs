@@ -178,6 +178,9 @@ static class ClaudeApp
 {
     static Process? Desktop() => Process.GetProcessesByName("claude").FirstOrDefault(p => p.MainWindowHandle != IntPtr.Zero);
 
+    /// The Claude app has a window open (Claude Code in a terminal has none).
+    public static bool Running => Desktop() != null;
+
     static bool IsFront()
     {
         var h = Win.GetForegroundWindow();
@@ -652,7 +655,7 @@ sealed class SidePanel : Window
         var fresh = keys.Where(k => !seen.Contains(k)).ToHashSet();
         if (fresh.Count > 0) entered = DateTime.Now; // a new request: the pet walks in
         seen = keys;
-        Visible(store.Sessions.Count > 0 || asks.Count > 0 || problem != null);
+        Visible(store.Sessions.Count > 0 || asks.Count > 0 || problem != null || ClaudeApp.Running); // there while Claude is open
         var s = Signature(asks);
         if (!force && s == sig) return;
         sig = s;
@@ -1358,6 +1361,7 @@ sealed class SidePanel : Window
         frame++;
         if (frame % 24 == 0)
             foreach (var (text, since) in ages) text.Text = Core.Ago(since);
+        if (frame % 48 == 0) Render(); // every 2s: show up when Claude opens, step away when it quits
         if (pet == null || !shown) return;
         var now = DateTime.Now;
         double t = (now - entered).TotalSeconds;
