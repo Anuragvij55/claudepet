@@ -849,6 +849,14 @@ final class TextModel: ObservableObject {
 }
 
 /// One line of monospaced text that scrolls when it doesn't fit.
+/// Every character of the monospaced system font is equally wide at every weight, so text is measured by count.
+/// The font is made once: making one per redraw crashed the app when the system briefly handed back none.
+let monoAdvance: CGFloat = {
+    let w = NSFont.monospacedSystemFont(ofSize: 100, weight: .regular).maximumAdvancement.width / 100
+    return w > 0 ? w : 0.618
+}()
+func monoWidth(_ s: String, _ size: CGFloat) -> CGFloat { CGFloat(s.count) * size * monoAdvance }
+
 struct Marquee: View {
     let text: String
     let size: CGFloat
@@ -856,7 +864,7 @@ struct Marquee: View {
     let started: Date
 
     var body: some View {
-        let w = (text as NSString).size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: size, weight: .regular)]).width
+        let w = monoWidth(text, size)
         Group {
             if w <= width {
                 Text(text).fixedSize()
@@ -883,9 +891,7 @@ struct TextBlock: View {
 
     // Monospaced throughout: the Touch Bar draws proportional text wider than SwiftUI measures it.
     @ViewBuilder func content(box: CGFloat) -> some View {
-        let mono = { (s: String, size: CGFloat, w: NSFont.Weight) in
-            (s as NSString).size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: size, weight: w)]).width
-        }
+        let mono = { (s: String, size: CGFloat, _: NSFont.Weight) in monoWidth(s, size) }
         let head = HStack(spacing: 4) {
             if m.dot { Circle().fill(m.tint).frame(width: 7, height: 7) }
             Text(m.title).font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(m.tint).fixedSize()
@@ -2248,6 +2254,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// If the app ever crashes, open it again so the pet does not stay gone. Only after it has run a while,
+/// so a crash at launch cannot loop. Quit and kill (SIGTERM) are not crashes and are left alone.
+let reopenArgs = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: 5)
+var reopenEnv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>? = nil
+var startedAt: time_t = 0
+let reopenAfter: time_t = 30
+
+func reopenOnCrash() {
+    for (i, a) in ["/usr/bin/open", "-n", "-g", Bundle.main.bundlePath].enumerated() { reopenArgs[i] = strdup(a) }
+    reopenArgs[4] = nil
+    reopenEnv = environ
+    startedAt = time(nil)
+    for sig in [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE] {
+        signal(sig) { sig in
+            if time(nil) - startedAt >= reopenAfter {
+                var pid: pid_t = 0
+                _ = posix_spawn(&pid, reopenArgs[0], nil, nil, reopenArgs, reopenEnv)
+            }
+            signal(sig, SIG_DFL) // then crash as before, so the crash report is still written
+            raise(sig)
+        }
+    }
+}
+
 @main
 struct Main {
     static func main() {
@@ -2256,6 +2286,7 @@ struct Main {
         if args.contains("--hook") { runHook(); return }
         if args.contains("--check") { selfCheck(); return }
         if args.contains("--dump") { dump(); return }
+        reopenOnCrash()
         MainActor.assumeIsolated {
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
@@ -2392,6 +2423,11 @@ func selfCheck() {
     precondition(syncHook(on: true, file: tmp) != nil && (try! String(contentsOf: tmp)) == "{ not json") // never clobbers
     try? FileManager.default.removeItem(at: tmp)
     try? FileManager.default.removeItem(atPath: tmp.path + ".bak-claudepet")
+
+    for (t, size, w) in [("git add · git commit", 10.0, NSFont.Weight.bold), ("palette.json", 12, .bold), ("Run", 11, .medium)] {
+        let real = (t as NSString).size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: size, weight: w)]).width
+        precondition(abs(monoWidth(t, size) - real) < 0.5, "mono width \(t)")
+    }
 
     // every text colour on the fill it sits on stays readable (WCAG AA, 4.5:1)
     for (fg, bg) in [(Palette.text, Palette.accentFill), (Palette.text, Palette.allowFill), (Palette.text, Palette.riskFill),
